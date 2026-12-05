@@ -1,7 +1,21 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="OpenSH: talk to your terminal in plain English" width="100%" />
+<img src="docs/assets/brand/banner.png" alt="OpenSH: talk to your terminal in plain English" width="100%" />
 
+
+
+<!-- vet-brand-kit:start -->
+<p align="center">
+  <img src="docs/assets/brand/logo.svg" alt="OpenSH logo" width="60" height="60">
+</p>
+
+<p align="center">
+  <a href="https://opensh.vercel.app"><img src="docs/assets/brand/btn-site.svg" alt="Live Site"></a>
+  <a href="#quick-start"><img src="docs/assets/brand/btn-quickstart.svg" alt="Install"></a>
+  <a href="#features"><img src="docs/assets/brand/btn-features.svg" alt="Features"></a>
+  <a href="SECURITY.md"><img src="docs/assets/brand/btn-security.svg" alt="Security"></a>
+</p>
+<!-- vet-brand-kit:end -->
 **Talk to your terminal in plain English.**
 
 [![CI](https://github.com/muhib-karim/OpenSH/actions/workflows/ci.yml/badge.svg)](https://github.com/muhib-karim/OpenSH/actions/workflows/ci.yml)
@@ -14,6 +28,13 @@
 **[Quick start](#quick-start)** · **[Usage](#usage)** · **[Safety](#safety)** · **[Configuration](#configuration)** · **[Architecture](#architecture)** · **[Testing](#testing)** · **[Limitations](#limitations-and-roadmap)**
 
 </div>
+
+
+<!-- vet-poster:start -->
+<p align="center">
+  <img src="docs/assets/brand/poster.png" alt="OpenSH architecture overview" width="100%">
+</p>
+<!-- vet-poster:end -->
 
 ## What it is
 

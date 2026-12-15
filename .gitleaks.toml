@@ -6,6 +6,7 @@ description = "Synthetic token shapes in redaction regression tests"
 commits = [
   "d566cae3715a136665072e5ae96a11300b653e54",
   "44a7dcf0677e3971f9a2a50e04a943af27b7c51b",
+  "3bc22e0fd5167dd3a884e3cd77439a2b9986c30f",
 ]
 paths = [
   '''^tests/test_regressions\.py$''',

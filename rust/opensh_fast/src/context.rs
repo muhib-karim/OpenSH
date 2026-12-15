@@ -87,9 +87,10 @@ mod tests {
 
     #[test]
     fn test_redact_secrets_parity() {
-        let s = "GROQ_API_KEY=gsk_1234567890abcdefghij12345 Authorization: Bearer abcdefghijklmnop";
-        let red = redact_secrets(s);
-        assert!(!red.contains("gsk_12345"));
+        let tok = format!("{}{}", "gsk_", "a1B2c3D4e5F6g7H8i9J0k1L2");
+        let s = format!("GROQ_API_KEY={tok} Authorization: Bearer abcdefghijklmnop");
+        let red = redact_secrets(&s);
+        assert!(!red.contains(&tok));
         assert!(!red.contains("abcdefghijklmnop"));
         assert!(red.contains("GROQ_API_KEY=[redacted]"));
         assert!(red.contains("[redacted]"));

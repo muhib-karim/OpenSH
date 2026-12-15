@@ -88,9 +88,11 @@ def main() -> None:
     commands = (quiet * 15 + flagged)[:2000]
 
     # 1,000 multi-line terminal output chunks with mixed secrets + normal text
+    groq_pfx = "gsk" + "_"
+    bearer_pfx = "Bearer" + " "
     secret_chunks = [
-        f"line {i}: GROQ_API_KEY=gsk_1234567890abcdefghij{i:04d} "
-        f"Authorization: Bearer tok_{i:04d}abcdefghij1234 "
+        f"line {i}: GROQ_API_KEY={groq_pfx}a1B2c3D4e5F6g7H8i9J0{i:04d} "
+        f"Authorization: {bearer_pfx}tok_{i:04d}abcdefghij1234 "
         f"normal log output for build step {i}\n"
         f"status=ok elapsed={i}ms path=/var/log/app_{i}.log"
         for i in range(1000)

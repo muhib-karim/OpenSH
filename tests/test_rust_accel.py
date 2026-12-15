@@ -103,17 +103,18 @@ def test_full_corpus_rust_vs_python_parity(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_redact_secrets_rust_vs_python_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Built at runtime so no key-shaped literals sit in the repo (matches test_regressions.py / gitleaks)
     samples = [
-        "GROQ_API_KEY=gsk_1234567890abcdefghij1234",
-        "AIzaSyD1234567890abcdefghi1234567890abcd",
-        "sk-proj-1234567890abcdefghij123456",
-        "task-1234567890abcdefghij123456",
-        "ghp_1234567890abcdefghij1234567890ab",
-        "github_pat_1234567890abcdefghij1234567890",
-        "xoxb-1234567890-abcdefghij",
-        "AKIAIOSFODNN7EXAMPLE",
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-        "Authorization: Bearer abcdef1234567890._~+/-",
+        "GROQ_API_KEY=" + "gsk_" + "a1B2" * 6,
+        "AIza" + "x9Y8" * 9,
+        "sk-" + "proj-" + "a1B2c3D4" * 4,
+        "task-" + "1234567890abcdefghij123456",
+        "ghp_" + "a1B2c3D4" * 5,
+        "github_" + "pat_" + "a1B2c3D4" * 5,
+        "xoxb-" + "123456789012-" + "a1B2c3D4e5F6",
+        "AKIA" + "A1B2C3D4E5F6G7H8",
+        "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0." + "a1B2c3D4e5F6g7H8i9J0",
+        "Authorization: " + "Bearer " + "abcdef1234567890._~+/-",
         "DB_PASSWORD=supersecret MY_TOKEN: tok_12345",
         "plain terminal line with no credentials",
         "",

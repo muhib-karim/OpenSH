@@ -42,3 +42,11 @@ build/
 
 # Old nlsh files (kept for reference during development)
 nlsh.py
+
+# Rust accelerator build artifacts
+rust/*/target/
+target/
+*.so
+*.pyd
+*.dylib
+*.whl

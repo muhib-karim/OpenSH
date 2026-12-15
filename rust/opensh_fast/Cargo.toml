@@ -1,0 +1,24 @@
+[package]
+name = "opensh_fast"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust deterministic shell AST guard, secret redactor, and context scorer for OpenSH"
+license = "MIT"
+
+[lib]
+name = "opensh_fast"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["dep:pyo3", "pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.25", optional = true }
+regex = "1.11"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -189,6 +189,7 @@ On macOS and Linux both files are created readable by you only. `!auth` rewrites
 | `OPSH_TIMEOUT` | Seconds a command may run; `0` for no limit. Default: 60 on Windows, no limit elsewhere. |
 | `OPSH_NO_UPDATE_CHECK` | Set to anything to skip the update check. |
 | `NO_COLOR` | Set to anything to turn colour off. |
+| `OPENSH_DISABLE_RUST`, `OPSH_DISABLE_RUST` | Set to any non-empty value to force the pure-Python fallback even when `opensh_fast` is installed. |
 
 **Models.** The defaults are `openai/gpt-oss-120b` on Groq and `gemini-3.6-flash` on Gemini. Providers retire models regularly; if yours has gone, OpenSH says so and you can point `OPSH_MODEL` at a current one without waiting for a release.
 
@@ -220,6 +221,32 @@ flowchart LR
 - **`.github/workflows/release.yml`**: on a `v*` tag, checks the tag against `__version__`, runs the tests, builds PyInstaller binaries on all 3 OSes and publishes them with `SHA256SUMS`.
 - **`docs/`**: banner, demo image and the static landing page (deployed to [opensh.vercel.app](https://opensh.vercel.app) via `vercel.json`).
 
+## Optional native Rust accelerator (`opensh_fast`)
+
+OpenSH remains a zero-dependency single-file Python CLI by default. When compiled and installed, the optional PyO3/maturin crate in `rust/opensh_fast/` accelerates the safety guard, secret redaction, and large-directory context ranking transparently (`try: import opensh_fast`), with a 100%-parity pure-Python fallback (forceable via `OPENSH_DISABLE_RUST=1` or `OPSH_DISABLE_RUST=1`).
+
+- **Deterministic shell AST + linear-time DFA guard (`destructive_reason`, `batch_destructive_reasons`)**: zero-copy `Cow<str>` normalizer, zero-copy command segmenter, recursive `sh -c`/`bash -c` and assignment-RHS inspection, PowerShell `gcm`/`&` unwrapping, container/cloud delete rules (`docker rm -f`, `aws s3 rm --recursive`), and linear-time `RegexSet` matching (ReDoS-proof).
+- **Hardened security & reliability (both Rust and Python fallback)**: atomic `0o600` temp-file + `fsync` + `os.replace` writes in `_write_private` with `_CONFIG_LOCK`; closed 14 additional bypasses including `>|`/`1>`/`>>` system & raw-device overwrites, `~/.ssh/authorized_keys` tampering, `../` path traversal, `sudo $(...)`/`env $(...)`, `base64 -d`/`xxd -r` decode pipelines, and `b64decode` one-liners; precompiled hot-path regexes; hoisted `frozenset`/`tuple` classifier lookups; O(N) history trimming; and query-ranked file context for directories with >20 entries.
+
+Build and install locally (requires Rust toolchain + `maturin`):
+
+```bash
+cd rust/opensh_fast && maturin develop --release
+python3 benchmarks/bench_rust_accel.py
+```
+
+### Measured performance (`benchmarks/bench_rust_accel.py`)
+
+Measured on Linux `x86_64` (8 vCPUs, Python 3.13.18) across 2,000 mixed safe/destructive/obfuscated guard commands, 1,000 secret-bearing terminal chunks, 50 × 2,000 context ranking queries (`top_k=20`), and 20,000 classifier inputs (median of 9 rounds):
+
+| Operation | Baseline Python | Opt Python Fallback | Rust (`opensh_fast`) | Speedup vs Baseline |
+| :--- | ---: | ---: | ---: | ---: |
+| `destructive_reason` × 2,000 (per-call) | `206.384 ms` | `111.010 ms` | `19.116 ms` | **10.80x** |
+| `batch_destructive_reasons` (2,000 cmds) | `206.384 ms` | `111.010 ms` | `15.177 ms` | **13.60x** |
+| `redact_secrets` × 1,000 chunks | `28.408 ms` | `28.408 ms` | `5.251 ms` | **5.41x** |
+| `score_context_items` (50 × 2,000 items) | `623.915 ms` | `623.915 ms` | `68.791 ms` | **9.07x** |
+| `is_natural_language` × 20,000 inputs | `242.651 ms` | `24.099 ms` | n/a (Python C-path) | **10.07x** |
+
 ## Testing
 
 ```bash
@@ -237,12 +264,15 @@ Provider HTTP calls are mocked (a fixture fails any test that reaches for the ne
 - `tests/test_regressions.py`: one test per bug fixed in 0.4.0 (models, config location, shell choice, reply cleaning, `cd`, classifier, exit codes, config and `.env`, provider errors, terminal handling, update check, uninstall, redaction).
 - `tests/test_core.py`: version comparison, the classifier, history, prompt contents, provider parsing and retry, the command runner, and a `--help` / `--version` smoke test.
 - `tests/test_repo_hygiene.py`: installers, changelog and CI configuration stay consistent.
+- `tests/test_rust_accel.py`: Rust-vs-Python parity across all 369+ flagged and 119 quiet commands, secret redaction, context scoring, atomic config writes, and fallback env toggles.
 
 ## Project structure
 
 ```text
 OpenSH/
 ├── opsh.py                  # the CLI (single file, stdlib only)
+├── rust/opensh_fast/        # optional PyO3/maturin Rust AST guard & context scorer
+├── benchmarks/              # reproducible BEFORE vs AFTER benchmark suite
 ├── tests/                   # pytest suite (see Testing)
 ├── install.sh / install.ps1 # installers (~/.opsh + PATH)
 ├── uninstall.sh / uninstall.ps1

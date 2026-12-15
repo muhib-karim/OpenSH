@@ -15,6 +15,7 @@ __version__ = "0.4.0"
 import argparse
 import contextlib
 import getpass
+import importlib
 import json
 import os
 import platform
@@ -23,16 +24,31 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
+
+# Optional native Rust accelerator (`rust/opensh_fast`). Pure-Python fallback stays 100% functional.
+_RUST_MOD: Any | None = None
+with contextlib.suppress(ImportError):
+    _RUST_MOD = importlib.import_module("opensh_fast")
+
+
+def _rust_disabled() -> bool:
+    return bool(os.environ.get("OPENSH_DISABLE_RUST") or os.environ.get("OPSH_DISABLE_RUST"))
+
+
+def using_rust() -> bool:
+    """True when the optional native Rust accelerator (opensh_fast) is active."""
+    return _RUST_MOD is not None and not _rust_disabled()
 
 # Importing readline switches on line editing and in-session history for input().
 # On Windows the module comes from the optional pyreadline3 package, which can
@@ -180,14 +196,30 @@ env_path = config_dir / ".env"
 config_path = config_dir / "config.json"
 
 
+_CONFIG_LOCK = threading.RLock()
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _write_private(path: Path, text: str) -> None:
-    """Write a file that only the current user can read. API keys live here."""
+    """Atomically write a file that only the current user can read. API keys live here."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    if os.name != "nt":
-        os.chmod(path, 0o600)  # tighten files created by older versions
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        if os.name != "nt":
+            os.chmod(path, 0o600)  # tighten files created by older versions
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 def load_config() -> dict[str, Any]:
@@ -202,7 +234,8 @@ def load_config() -> dict[str, Any]:
 
 def save_config(config: dict[str, Any]) -> None:
     """Save configuration to JSON file."""
-    _write_private(config_path, json.dumps(config, indent=2))
+    with _CONFIG_LOCK:
+        _write_private(config_path, json.dumps(config, indent=2))
 
 
 def _read_env_file() -> dict[str, str]:
@@ -223,7 +256,7 @@ def _read_env_file() -> dict[str, str]:
         key, value = key.strip(), value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        if _ENV_KEY_RE.fullmatch(key):
             values[key] = value
     return values
 
@@ -236,12 +269,13 @@ def load_env() -> None:
 
 def save_api_key(provider: str, api_key: str) -> None:
     """Save API key to .env file."""
-    env_vars = _read_env_file()
-    if provider == "groq":
-        env_vars["GROQ_API_KEY"] = api_key
-    else:
-        env_vars["GEMINI_API_KEY"] = api_key
-    _write_private(env_path, "".join(f"{key}={value}\n" for key, value in env_vars.items()))
+    with _CONFIG_LOCK:
+        env_vars = _read_env_file()
+        if provider == "groq":
+            env_vars["GROQ_API_KEY"] = api_key
+        else:
+            env_vars["GEMINI_API_KEY"] = api_key
+        _write_private(env_path, "".join(f"{key}={value}\n" for key, value in env_vars.items()))
 
 
 def _read_secret(prompt: str) -> str:
@@ -556,9 +590,56 @@ _SECRET_RE = re.compile(
 )
 
 
+_ALNUM_TOKEN_RE = re.compile(r"[^\W_]+")
+
+
 def redact_secrets(text: str) -> str:
     """Replace API keys and KEY=value style credentials with [redacted]."""
+    if not text:
+        return text
+    rust = _RUST_MOD
+    if rust is not None and not _rust_disabled():
+        return str(rust.redact_secrets(text))
     return _SECRET_RE.sub(lambda m: (m.group(1) or "") + "[redacted]", text)
+
+
+def _score_context_items_py(query: str, items: Sequence[str], top_k: int) -> list[tuple[int, float]]:
+    q_lower = query.lower()
+    q_tokens = _ALNUM_TOKEN_RE.findall(q_lower)
+    if not q_tokens:
+        return [(i, 0.0) for i in range(min(top_k, len(items)))]
+    q_set = frozenset(q_tokens)
+    q_prefix_tokens = tuple(qt for qt in q_tokens if len(qt) >= 3)
+    check_sub = len(q_lower) >= 3
+    scored: list[tuple[int, float]] = []
+    for idx, item in enumerate(items):
+        item_lower = item.lower()
+        item_tokens = _ALNUM_TOKEN_RE.findall(item_lower)
+        score = 6.0 if (check_sub and q_lower in item_lower) else 0.0
+        for tok in item_tokens:
+            if tok in q_set:
+                score += 3.0
+            elif q_prefix_tokens and any(tok.startswith(qt) or qt.startswith(tok) for qt in q_prefix_tokens):
+                score += 1.5
+        denom = 1.0 + len(item_tokens) * 0.1
+        scored.append((idx, score / denom))
+    scored.sort(key=lambda pair: (-pair[1], pair[0]))
+    return scored[:top_k]
+
+
+def score_context_items(query: str, items: Sequence[str], top_k: int = 20) -> list[tuple[int, float]]:
+    """Rank candidate file names or history entries against a query.
+
+    Returns up to `top_k` `(original_index, score)` pairs sorted by descending score, then index.
+    Uses the native Rust accelerator (`opensh_fast`) when available.
+    """
+    if top_k <= 0 or not items:
+        return []
+    rust = _RUST_MOD
+    if rust is not None and not _rust_disabled():
+        raw = rust.score_context_items(query, list(items), top_k)
+        return [(int(idx), float(score)) for idx, score in raw]
+    return _score_context_items_py(query, items, top_k)
 
 
 def get_context_size() -> int:
@@ -572,10 +653,15 @@ def add_to_history(command: str, output: str = "") -> None:
         "command": redact_secrets(command),
         "output": redact_secrets(output)[:500] if output else ""
     })
-    while len(command_history) > MAX_HISTORY:
-        command_history.pop(0)
-    while get_context_size() > MAX_CONTEXT_CHARS and len(command_history) > 1:
-        command_history.pop(0)
+    # Trim excess entries in one O(N) slice delete instead of repeated O(N) pop(0) rescans.
+    drop = max(0, len(command_history) - MAX_HISTORY)
+    total = sum(len(e["command"]) + len(e["output"]) for e in command_history[drop:])
+    while total > MAX_CONTEXT_CHARS and (len(command_history) - drop) > 1:
+        evicted = command_history[drop]
+        total -= len(evicted["command"]) + len(evicted["output"])
+        drop += 1
+    if drop:
+        del command_history[:drop]
 
 
 def format_history() -> str:
@@ -592,27 +678,33 @@ def format_history() -> str:
     return "\n".join(lines)
 
 
-def _listing(folder: str | Path) -> list[str]:
-    """First 20 names in a folder, sorted, with control characters escaped."""
+def _listing(folder: str | Path, query: str = "") -> list[str]:
+    """Up to 20 names in a folder with control characters escaped (query-ranked when >20 files)."""
     try:
-        return [printable(item)[:120] for item in sorted(os.listdir(folder))[:20]]
+        names = sorted(os.listdir(folder))
     except OSError:
         return []
+    if query and len(names) > 20:
+        ranked = score_context_items(query, names, top_k=20)
+        selected = [names[idx] for idx, _ in ranked]
+    else:
+        selected = names[:20]
+    return [printable(item)[:120] for item in selected]
 
 
-def get_file_context(cwd: str) -> str:
+def get_file_context(cwd: str, query: str = "") -> str:
     """Get current directory and desktop file listings for AI context."""
     context_parts = []
 
-    # Current directory listing (top 20 items)
-    items = _listing(cwd)
+    # Current directory listing (top 20 items, query-ranked in large directories)
+    items = _listing(cwd, query=query)
     if items:
         context_parts.append(f"Files in current directory ({cwd}):\n" + "\n".join(f"  {item}" for item in items))
 
     # Desktop listing if not already in desktop
     desktop_path = Path.home() / "Desktop"
     if desktop_path.exists() and str(desktop_path) != cwd:
-        items = _listing(desktop_path)
+        items = _listing(desktop_path, query=query)
         if items:
             context_parts.append("Files on Desktop:\n" + "\n".join(f"  {item}" for item in items))
 
@@ -621,7 +713,7 @@ def get_file_context(cwd: str) -> str:
 
 def get_command(user_input: str, cwd: str) -> str:
     history_context = format_history()
-    file_context = get_file_context(cwd)
+    file_context = get_file_context(cwd, query=user_input)
 
     # Platform-specific shell instructions
     if PLATFORM["name"] == "Windows":
@@ -690,83 +782,93 @@ def _reads_like_prose(text: str) -> bool:
     return rest[0] in ("a", "an") and len(rest[1]) > 1
 
 
+_WIN_SHELL_COMMANDS: frozenset[str] = frozenset((
+    "dir", "cls", "type", "copy", "move", "del", "md", "rd",
+    "pwd", "ls", "cat", "clear", "whoami", "date", "time",
+    "ipconfig", "ping", "netstat", "nslookup", "tracert", "arp",
+    "tasklist", "taskkill", "systeminfo", "hostname", "ver",
+    "diskpart", "chkdsk", "format",
+    "tree", "fc", "comp", "more", "sort", "find", "findstr",
+    "attrib", "xcopy", "robocopy", "where", "set", "path",
+))
+_WIN_SHELL_STARTERS: tuple[str, ...] = (
+    "cd ", "cd\\", "cd/", "dir ", "echo ", "type ",
+    "copy ", "move ", "del ", "ren ", "rename ", "md ", "mkdir ",
+    "rd ", "rmdir ", "attrib ", "xcopy ", "robocopy ",
+    "get-", "set-", "new-", "remove-", "copy-", "move-", "out-",
+    "write-", "read-", "start-", "stop-", "invoke-", "test-",
+    "select-", "where-", "foreach-", "sort-", "group-",
+    "git ", "npm ", "node ", "npx ", "yarn ", "pnpm ",
+    "python ", "python3 ", "py ", "pip ", "pip3 ",
+    "cargo ", "rustc ", "go ", "java ", "javac ",
+    "dotnet ", "nuget ",
+    "curl ", "wget ", "ssh ", "scp ", "docker ", "kubectl ",
+    "code ", "notepad ", "explorer ",
+    "./", ".\\", "/", "\\", "~", "$", ">", ">>", "|", "&&", ";",
+)
+_UNIX_SHELL_COMMANDS: frozenset[str] = frozenset((
+    "ls", "pwd", "clear", "whoami", "date", "cal", "uptime",
+    "top", "htop", "ps", "kill", "killall", "jobs", "bg", "fg",
+    "cat", "head", "tail", "less", "more", "touch", "stat",
+    "find", "grep", "awk", "sed", "wc", "sort", "uniq", "diff",
+    "tar", "zip", "unzip", "gzip", "gunzip", "bzip2",
+    "chmod", "chown", "chgrp", "id", "groups", "passwd",
+    "df", "du", "free", "mount", "umount",
+    "ping", "curl", "wget", "ssh", "scp", "netstat", "ifconfig", "ip",
+    "apt", "yum", "dnf", "pacman", "brew", "snap", "flatpak",
+    "man", "which", "whereis", "history", "alias", "source", "export",
+))
+_UNIX_SHELL_STARTERS: tuple[str, ...] = (
+    "cd ", "ls ", "ll ",
+    "cat ", "head ", "tail ", "touch ", "rm ", "cp ", "mv ",
+    "mkdir ", "rmdir ", "chmod ", "chown ", "ln ",
+    "echo ", "grep ", "sed ", "awk ", "cut ", "tr ", "xargs ",
+    "git ", "npm ", "node ", "npx ", "yarn ", "pnpm ",
+    "python ", "python3 ", "pip ", "pip3 ",
+    "cargo ", "rustc ", "go ", "java ", "javac ",
+    "make ", "cmake ", "gcc ", "g++ ", "clang ",
+    "brew ", "apt ", "apt-get ", "yum ", "dnf ", "pacman ", "snap ",
+    "sudo ", "su ", "ssh ", "scp ", "curl ", "wget ",
+    "docker ", "kubectl ", "aws ", "gcloud ", "az ",
+    "vi ", "vim ", "nano ", "emacs ", "code ",
+    "open ", "xdg-open ",
+    "export ", "source ", "alias ",
+    "./", "/", "~", "$", ">", ">>", "|", "&&", ";",
+)
+
+
 def is_natural_language(text: str) -> bool:
     if text.startswith("!"):
         return False
 
+    text_lower = text.lower()
+
     # Exit commands
-    if text.lower() in EXIT_WORDS:
+    if text_lower in EXIT_WORDS:
         return False
 
     if _reads_like_prose(text):
         return True
 
-    # Common shell commands that should run directly
+    # Common shell commands that should run directly (O(1) set + C-level tuple startswith)
     if PLATFORM["name"] == "Windows":
-        shell_commands = [
-            "dir", "cls", "type", "copy", "move", "del", "md", "rd",
-            "pwd", "ls", "cat", "clear", "whoami", "date", "time",
-            "ipconfig", "ping", "netstat", "nslookup", "tracert", "arp",
-            "tasklist", "taskkill", "systeminfo", "hostname", "ver",
-            "diskpart", "chkdsk", "format",
-            "tree", "fc", "comp", "more", "sort", "find", "findstr",
-            "attrib", "xcopy", "robocopy", "where", "set", "path",
-        ]
-        shell_starters = [
-            "cd ", "cd\\", "cd/", "dir ", "echo ", "type ",
-            "copy ", "move ", "del ", "ren ", "rename ", "md ", "mkdir ",
-            "rd ", "rmdir ", "attrib ", "xcopy ", "robocopy ",
-            "Get-", "Set-", "New-", "Remove-", "Copy-", "Move-", "Out-",
-            "Write-", "Read-", "Start-", "Stop-", "Invoke-", "Test-",
-            "Select-", "Where-", "ForEach-", "Sort-", "Group-",
-            "git ", "npm ", "node ", "npx ", "yarn ", "pnpm ",
-            "python ", "python3 ", "py ", "pip ", "pip3 ",
-            "cargo ", "rustc ", "go ", "java ", "javac ",
-            "dotnet ", "nuget ",
-            "curl ", "wget ", "ssh ", "scp ", "docker ", "kubectl ",
-            "code ", "notepad ", "explorer ",
-            "./", ".\\", "/", "\\", "~", "$", ">", ">>", "|", "&&", ";",
-        ]
-    else:
-        shell_commands = [
-            "ls", "pwd", "clear", "whoami", "date", "cal", "uptime",
-            "top", "htop", "ps", "kill", "killall", "jobs", "bg", "fg",
-            "cat", "head", "tail", "less", "more", "touch", "stat",
-            "find", "grep", "awk", "sed", "wc", "sort", "uniq", "diff",
-            "tar", "zip", "unzip", "gzip", "gunzip", "bzip2",
-            "chmod", "chown", "chgrp", "id", "groups", "passwd",
-            "df", "du", "free", "mount", "umount",
-            "ping", "curl", "wget", "ssh", "scp", "netstat", "ifconfig", "ip",
-            "apt", "yum", "dnf", "pacman", "brew", "snap", "flatpak",
-            "man", "which", "whereis", "history", "alias", "source", "export",
-        ]
-        shell_starters = [
-            "cd ", "ls ", "ll ",
-            "cat ", "head ", "tail ", "touch ", "rm ", "cp ", "mv ",
-            "mkdir ", "rmdir ", "chmod ", "chown ", "ln ",
-            "echo ", "grep ", "sed ", "awk ", "cut ", "tr ", "xargs ",
-            "git ", "npm ", "node ", "npx ", "yarn ", "pnpm ",
-            "python ", "python3 ", "pip ", "pip3 ",
-            "cargo ", "rustc ", "go ", "java ", "javac ",
-            "make ", "cmake ", "gcc ", "g++ ", "clang ",
-            "brew ", "apt ", "apt-get ", "yum ", "dnf ", "pacman ", "snap ",
-            "sudo ", "su ", "ssh ", "scp ", "curl ", "wget ",
-            "docker ", "kubectl ", "aws ", "gcloud ", "az ",
-            "vi ", "vim ", "nano ", "emacs ", "code ",
-            "open ", "xdg-open ",
-            "export ", "source ", "alias ",
-            "./", "/", "~", "$", ">", ">>", "|", "&&", ";",
-        ]
+        if text_lower in _WIN_SHELL_COMMANDS:
+            return False
+        return not text_lower.startswith(_WIN_SHELL_STARTERS)
 
-    text_lower = text.lower()
-    if text_lower in [c.lower() for c in shell_commands]:
+    if text_lower in _UNIX_SHELL_COMMANDS:
         return False
-    return not any(text.lower().startswith(s.lower()) for s in shell_starters)
+    return not text_lower.startswith(_UNIX_SHELL_STARTERS)
 
 
 # --- Directory changes -------------------------------------------------------
 # A directory change has to happen in this process, not in a subprocess.
 _COMPOUND_RE = re.compile(r"[;&|\n<>`]|\$\(")
+_CD_WIN_RE = re.compile(r"(?i)^(?:cd|chdir|set-location|sl)(?=$|\s)\s*(.*)$", re.DOTALL)
+_CD_UNIX_RE = re.compile(r"(?i)^(?:cd|chdir|set-location)(?=$|\s)\s*(.*)$", re.DOTALL)
+_CD_COMPACT_RE = re.compile(r"(?i)^cd(\.\.[\\/.\w-]*|[\\/].*)$")
+_CD_FLAG_RE = re.compile(r"(?i)^(-path|-literalpath|/d)\s+")
+_PS_ENV_RE = re.compile(r"(?i)\$env:(\w+)")
 _previous_dir: str | None = None
 
 
@@ -779,16 +881,16 @@ def parse_cd(command: str) -> str | None:
     text = command.strip()
     if _COMPOUND_RE.search(text):
         return None
-    names = "cd|chdir|set-location" + ("|sl" if PLATFORM["name"] == "Windows" else "")
-    match = re.match(rf"(?i)^(?:{names})(?=$|\s)\s*(.*)$", text, re.DOTALL)
+    cd_re = _CD_WIN_RE if PLATFORM["name"] == "Windows" else _CD_UNIX_RE
+    match = cd_re.match(text)
     if match:
         target = match.group(1).strip()
     else:
-        match = re.match(r"(?i)^cd(\.\.[\\/.\w-]*|[\\/].*)$", text)  # cd.. cd\ cd/tmp
+        match = _CD_COMPACT_RE.match(text)  # cd.. cd\ cd/tmp
         if not match:
             return None
         target = match.group(1)
-    target = re.sub(r"(?i)^(-path|-literalpath|/d)\s+", "", target)
+    target = _CD_FLAG_RE.sub("", target)
     if len(target) >= 2 and target[0] == target[-1] and target[0] in "\"'":
         target = target[1:-1]
     return target
@@ -804,7 +906,7 @@ def change_directory(target: str) -> str | None:
             return "cd: no previous directory"
         path = _previous_dir
     else:
-        path = re.sub(r"(?i)\$env:(\w+)", lambda m: os.environ.get(m.group(1), m.group(0)), target)
+        path = _PS_ENV_RE.sub(lambda m: os.environ.get(m.group(1), m.group(0)), target)
         path = os.path.expandvars(os.path.expanduser(path))
         if PLATFORM["name"] == "Windows":
             path = path.replace("/", "\\")
@@ -835,6 +937,7 @@ _GUARD_RULES: list[tuple[str, str, int]] = [
     # deletes
     ("recursive or forced delete", rf"\brm\b(?={_S}\s-[a-z]*[rf])", _I),
     ("recursive or forced delete", rf"\brm\b(?={_S}\s--(recursive|force|no-preserve-root|dir)\b)", _I),
+    ("recursive or forced delete", rf"\brm\b(?={_S}\s[^\s]*\.\.[\\/][^\s]*(/etc|/boot|/\.\.(\s|$)))", _I),
     ("recursive or forced delete", rf"\b(remove-item|ri|rmdir|rd|del|erase)\b(?={_S}\s(-r\w*|-fo\w*|/s|/q|/f)\b)", _I),
     ("wildcard delete", rf"\b(rm|remove-item|ri|del|erase)\b(?={_S}\*)", _I),
     ("mass delete", rf"\bxargs\b{_S}\b(rm|shred|unlink)\b", _I),
@@ -848,7 +951,7 @@ _GUARD_RULES: list[tuple[str, str, int]] = [
     ("data wipe", rf"\bmv\b{_S}/dev/null\b|\brsync\b{_S}--delete|\bcrontab\b{_S}\s-[a-z]*r\b|\btar\b{_S}--remove-files", _I),
     ("data wipe", r"\bclear-(content|recyclebin|disk)\b|\breg\s+delete\b|\bvssadmin\s+delete\b|\bwevtutil\s+cl\b", _I),
     ("data wipe", rf"\bbcdedit\b{_S}/delete|\brobocopy\b{_S}/(mir|purge)\b", _I),
-    ("system file overwrite", rf"(>\s*|\btee\b{_S}\s)(/etc/|/boot/|/proc/sysrq)", _I),
+    ("system file overwrite", rf"(>\|?\s*|>>\s*|\btee\b{_S}\s)(/etc/|/boot/|/proc/sysrq|~?/?\.ssh/authorized_keys|\.\./[^\s]*(/etc/|/boot/))", _I),
     # disks and filesystems
     ("disk or filesystem", r"\bmkfs(\.\w+)?\b|\bmke2fs\b|\bmkswap\b|\bnewfs\w*\b|\bdiskpart\b|\bcipher\s+/w", _I),
     ("disk or filesystem", rf"\b(fdisk|sfdisk|sgdisk|parted)\b(?!{_S}(\s-l\b|--list\b|\sprint\b))", _I),
@@ -857,7 +960,7 @@ _GUARD_RULES: list[tuple[str, str, int]] = [
     ("disk or filesystem", r"\bdiskutil\s+(erase\w*|zerodisk|secureerase|partitiondisk|reformat)\b", _I),
     ("disk or filesystem", r"\bformat(-volume)?\s+[a-z]:|\b(format-volume|initialize-disk|remove-partition)\b", _I),
     ("disk or filesystem", rf"\bdd\b{_S}\bof=", _I),
-    ("raw device write", rf"(>\s*|\b(tee|cp|cat|dd)\b{_S}\s)/dev/(sd|hd|vd|xvd|nvme|mmcblk|r?disk|dm-|md\d|mapper/)", _I),
+    ("raw device write", rf"(>\|?\s*|>>\s*|\b(tee|cp|cat|dd)\b{_S}\s)/dev/(sd|hd|vd|xvd|nvme|mmcblk|r?disk|dm-|md\d|mapper/)", _I),
     # permissions (case-sensitive: chmod -R is recursive, chmod -r removes read access)
     ("recursive permission change", rf"\b(chmod|chown|chgrp|chattr|setfacl)\b(?={_S}\s(-[a-zA-Z]*R|--recursive\b))", 0),
     ("recursive permission change", rf"\b(icacls|cacls|takeown)\b{_S}\s/[tr]\b|\battrib\b{_S}\s/s\b", _I),
@@ -899,9 +1002,10 @@ _GUARD_RULES: list[tuple[str, str, int]] = [
     ("download and run", rf"\bcertutil\b{_S}-urlcache|\bbitsadmin\b{_S}/transfer", _I),
     ("hidden command", rf"\beval\b|\b(powershell|pwsh)(\.exe)?\b{_S}\s-e\w*\s+[a-z0-9+/=]{{12,}}", _I),
     ("hidden command", r"\$'[^']*\\(x[0-9a-f]{2}|u[0-9a-f]{4}|[0-7]{3})|\b(ba|z|da|k)?sh\s+-c\s+[\"']?\$\(", _I),
-    ("hidden command", r"(^|[;&|\n]\s*)(\$\{?\w+(:-[^}]*)?\}?\s+-\w|\$\(|`)", _I),
+    ("hidden command", r"(^|[;&|\n]\s*)((sudo|doas|env)\s+)*(\$\{?\w+(:-[^}]*)?\}?\s+-\w|\$\(|`)", _I),
+    ("hidden command", rf"\b(base64\s+(-[dD]|--decode)|xxd\s+-r)\b{_S}(\||>|<\()", _I),
     ("hidden command", rf"\b(python[\d.]*|perl|ruby|node|php)\b{_S}\s-(c|e)\b"
-                       r".*(os\.(system|remove|unlink|fork)|subprocess|shutil|system\(|exec\(|unlink|child_process|urlopen)",
+                       r".*(os\.(system|remove|unlink|fork)|subprocess|shutil|system\(|exec\(|unlink|child_process|urlopen|b64decode)",
      _I | re.DOTALL),
     ("control characters", r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", 0),
 ]
@@ -910,29 +1014,66 @@ _DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"), 
 _QUOTES = {**dict.fromkeys(map(ord, "\u201c\u201d\u201e"), '"'), **dict.fromkeys(map(ord, "\u2018\u2019\u201a"), "'")}
 
 
+_GUARD_TRANSLATE = {**_DASHES, **_QUOTES}
+_GUARD_LINE_CONT_RE = re.compile(r"\\\r?\n")
+_GUARD_SQL_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_GUARD_IFS_RE = re.compile(r"\$\{?IFS\}?")
+_GUARD_EMPTY_VAR_RE = re.compile(r"\$\{\w*\}")
+_GUARD_ANSI_DOLLAR_RE = re.compile(r"\$(?=['\"])")
+_GUARD_QUOTES_RE = re.compile(r"[\"'`^]")
+_GUARD_BSLASH_RE = re.compile(r"\\(?=[A-Za-z-])")
+_GUARD_SPACES_RE = re.compile(r"[ \t]+")
+
+
 def _guard_views(cmd: str) -> Iterator[str]:
-    """The two forms of a command the rules are matched against."""
-    raw = cmd.translate(_DASHES).translate(_QUOTES)
-    raw = re.sub(r"\\\r?\n", "", raw)  # shell line continuations
+    """The normalized forms of a command the rules are matched against."""
+    raw = cmd if cmd.isascii() else cmd.translate(_GUARD_TRANSLATE)
+    if "\\" in raw and "\n" in raw:
+        raw = _GUARD_LINE_CONT_RE.sub("", raw)  # shell line continuations
     yield raw
-    text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.DOTALL)  # SQL comments
-    text = re.sub(r"\$\{?IFS\}?", " ", text)  # $IFS used as a space
-    text = re.sub(r"\$\{\w*\}", "", text)  # empty-variable padding such as r${x}m
-    text = re.sub(r"\$(?=['\"])", "", text)  # bash ANSI-C quoting: $'r'$'m' is rm
-    text = re.sub(r"[\"'`^]", "", text)  # quotes, PowerShell backticks, cmd carets
-    text = re.sub(r"\\(?=[A-Za-z-])", "", text)  # r\m, -\rf
-    yield re.sub(r"[ \t]+", " ", text)
+    text = raw
+    if "/*" in text:
+        text = _GUARD_SQL_COMMENT_RE.sub(" ", text)  # SQL comments
+    if "$" in text:
+        text = _GUARD_IFS_RE.sub(" ", text)  # $IFS used as a space
+        text = _GUARD_EMPTY_VAR_RE.sub("", text)  # empty-variable padding such as r${x}m
+        text = _GUARD_ANSI_DOLLAR_RE.sub("", text)  # bash ANSI-C quoting: $'r'$'m' is rm
+    text = _GUARD_QUOTES_RE.sub("", text)  # quotes, PowerShell backticks, cmd carets
+    if "\\" in text:
+        text = _GUARD_BSLASH_RE.sub("", text)  # r\m, -\rf
+    if "\t" in text or "  " in text:
+        text = _GUARD_SPACES_RE.sub(" ", text)
+    if text != raw:
+        yield text
+
+
+def _destructive_reason_py(cmd: str) -> str | None:
+    for view in _guard_views(cmd):
+        for reason, pattern in _GUARD:
+            if pattern.search(view):
+                return reason
+    return None
 
 
 def destructive_reason(cmd: str) -> str | None:
     """Why a command needs confirmation, or None when it may run straight away."""
     if not cmd:
         return None
-    for view in _guard_views(cmd):
-        for reason, pattern in _GUARD:
-            if pattern.search(view):
-                return reason
-    return None
+    rust = _RUST_MOD
+    if rust is not None and not _rust_disabled():
+        res: str | None = rust.destructive_reason(cmd)
+        return res
+    return _destructive_reason_py(cmd)
+
+
+def batch_destructive_reasons(cmds: Sequence[str]) -> list[str | None]:
+    """Check a batch of commands, using the native Rust AST/DFA guard when available."""
+    if not cmds:
+        return []
+    rust = _RUST_MOD
+    if rust is not None and not _rust_disabled():
+        return list(rust.batch_destructive_reasons(list(cmds)))
+    return [_destructive_reason_py(c) if c else None for c in cmds]
 
 
 def is_destructive(cmd: str) -> bool:
@@ -965,8 +1106,11 @@ INTERACTIVE_COMMANDS = {"vim", "vi", "nvim", "nano", "emacs", "top", "htop", "le
                         "ssh", "watch", "tmux", "screen"}
 
 
+_INTERACTIVE_META_RE = re.compile(r"[|;&<>\n]")
+
+
 def _is_interactive(cmd: str) -> bool:
-    if re.search(r"[|;&<>\n]", cmd):
+    if _INTERACTIVE_META_RE.search(cmd):
         return False
     words = cmd.split()
     if words and words[0] == "sudo":

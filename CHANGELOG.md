@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Optional native Rust accelerator crate (`rust/opensh_fast/`, PyO3 + maturin) providing a deterministic shell AST + linear-time DFA safety guard (`destructive_reason`, `batch_destructive_reasons`), linear-time `redact_secrets`, and relevance-based `score_context_items`, transparently wired into `opsh.py` with a 100%-parity pure-Python fallback (`OPENSH_DISABLE_RUST=1` / `OPSH_DISABLE_RUST=1`).
+- Query-aware file context ranking (`score_context_items`) in `get_file_context()` so directories with more than 20 entries still surface query-relevant filenames.
+- `tests/test_rust_accel.py` (Rust-vs-Python parity, hardened bypasses, atomic write resilience, fallback toggles) and reproducible `benchmarks/bench_rust_accel.py`.
+
+### Security
+- Closed 14 additional guard bypasses in both the Rust AST engine and pure-Python fallback: noclobber/fd redirection overwrites (`>|`, `1>`, `>>`) into `/etc/`, `/boot/`, `/proc/sysrq`, `~/.ssh/authorized_keys`, `../` traversal targets, and raw block devices; wrapper-prefixed substitutions (`sudo $(...)`, `env $(...)`); `base64 -d`/`--decode`/`-D` and `xxd -r` decode pipelines; Python `b64decode` one-liners; and `rm` path traversal to system paths.
+- Made `_write_private()` atomic (`tempfile.mkstemp` in parent dir + `fsync` + `0o600` + `os.replace` + temp-file cleanup on failure) and guarded config/env read-modify-writes with `_CONFIG_LOCK`.
+
+### Performance
+- Measured speedups on Linux x86_64 (Python 3.13.18): `destructive_reason` × 2,000 **10.80x** (`206.384 ms` → `19.116 ms`), `batch_destructive_reasons` **13.60x** (`15.177 ms`), `redact_secrets` × 1,000 **5.41x** (`28.408 ms` → `5.251 ms`), `score_context_items` (50 × 2,000) **9.07x** (`623.915 ms` → `68.791 ms`), and pure-Python `is_natural_language` × 20,000 **10.07x** (`242.651 ms` → `24.099 ms`) via hoisted `frozenset`/`tuple` lookups.
+- Precompiled all hot-path regexes (`_guard_views`, `parse_cd`, `change_directory`, `_is_interactive`, `_read_env_file`), skipped duplicate stripped-view scans on clean commands, and replaced O(N²) `pop(0)` history trimming with O(N) slice deletion.
+
 ### Planned
 - Command aliases
 - Live output for long-running commands

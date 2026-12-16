@@ -59,6 +59,19 @@ It is a single Python file that uses only the standard library. Provider calls g
 - **Fast for everyday use.** Ordinary shell input is detected locally and never sent to the model.
 - **A check before risky commands run.** Generated commands pass a destructive-command guard with its own test suite, and anything it flags needs an explicit `y`.
 
+## OpenSH vs NewTerminal-AI
+
+Looking for a **PowerShell-native, local-LLM** workflow instead? See [NewTerminal-AI](https://github.com/muhib-karim/NewTerminal-AI) — our sister project designed specifically around PowerShell's AST and local Ollama inference. The two projects are complementary:
+
+| | **OpenSH (`opsh`)** | **[NewTerminal-AI](https://github.com/muhib-karim/NewTerminal-AI)** |
+| :--- | :--- | :--- |
+| **Target shell & OS** | Cross-platform standalone CLI (**Bash**, **Zsh**, and **PowerShell** across Linux, macOS, Windows) | Native **PowerShell module** (`.psm1`) for PowerShell 7+ and Windows PowerShell 5.1 |
+| **LLM backend** | Cloud APIs (**Groq** / **Google Gemini**) via stdlib `urllib` | **Local Ollama** models (`llama3.2:1b` by default — offline & privacy-first) |
+| **Safety gate** | Shell-agnostic normalizer & pattern guard (`opsh.py`) + optional `opensh_fast` PyO3 Rust DFA | Deep **PowerShell syntax-tree (AST)** walker (`Parser::ParseInput`) + optional `ntai-fast` C-ABI Rust accelerator |
+| **Workflow** | Everyday interactive shell (`opsh`) & CI/scripted one-shot mode (`opsh -c`) | PowerShell module commands (`ai`, `aia`, `nl`, `AI>` REPL) integrated with your PowerShell profile |
+
+Use **OpenSH** when you want one lightweight Python CLI across Bash, Zsh, and PowerShell backed by fast cloud models; use **NewTerminal-AI** when you live inside PowerShell and want local Ollama inference with full PowerShell AST inspection.
+
 ## Features
 
 | | |

@@ -24,6 +24,10 @@
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](https://github.com/muhib-karim/OpenSH/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/muhib-karim/OpenSH/blob/main/LICENSE)
 [![Website](https://img.shields.io/badge/website-opensh.vercel.app-eab308)](https://opensh.vercel.app)
+[![Total Downloads](https://img.shields.io/github/downloads/muhib-karim/OpenSH/total?style=for-the-badge&color=22C55E&label=Total%20Downloads)](https://github.com/muhib-karim/OpenSH/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/muhib-karim/OpenSH?style=for-the-badge&color=FBBF24&label=Stars)](https://github.com/muhib-karim/OpenSH/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/muhib-karim/OpenSH?style=for-the-badge&color=38BDF8&label=Forks)](https://github.com/muhib-karim/OpenSH/network/members)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=071222&labelColor=0B192E)](https://buymeacoffee.com/muhib.karim)
 
 **[Quick start](#quick-start)** · **[Usage](#usage)** · **[Safety](#safety)** · **[Configuration](#configuration)** · **[Architecture](#architecture)** · **[Testing](#testing)** · **[Limitations](#limitations-and-roadmap)**
 
@@ -305,8 +309,19 @@ Issues and PRs are welcome. Please add a test in `tests/` for anything that touc
 - **Language:** Python, standard library only (API calls go through `urllib`); `pyreadline3` is optional on Windows
 - **CI:** GitHub Actions (ruff, mypy, pytest, gitleaks)
 
+
+## Support
+
+<p align="center">
+  If <strong>OpenSH</strong> saves you time, consider supporting ongoing development:
+</p>
+<p align="center">
+  <a href="https://buymeacoffee.com/muhib.karim" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48">
+  </a>
+</p>
 ## License
 
 MIT License. Copyright 2026 Muhib Karim. See [LICENSE](LICENSE).
 
-Based on [nlsh](https://github.com/junaid-mahmood/nlsh) by Junaid Mahmood; see [CREDITS.md](CREDITS.md). If OpenSH is useful to you, you can support it on [Ko-fi](https://ko-fi.com/ai_dev_2024).
+Based on [nlsh](https://github.com/junaid-mahmood/nlsh) by Junaid Mahmood; see [CREDITS.md](CREDITS.md).

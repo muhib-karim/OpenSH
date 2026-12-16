@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 180 180">
-  <rect x="3" y="3" width="174" height="174" rx="36" fill="#111" stroke="#eab308" stroke-width="6"/>
-  <path d="M44 66 L84 92 L44 118" fill="none" stroke="#facc15" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="96" y="112" width="44" height="12" rx="6" fill="#facc15"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 180 180" role="img" aria-label="OpenSH monochrome mark">
+  <rect x="4" y="4" width="172" height="172" rx="34" fill="#111114" stroke="rgba(255,255,255,0.22)" stroke-width="4"/>
+  <path d="M46 66 L86 92 L46 118" fill="none" stroke="#fafafa" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="96" y="112" width="42" height="12" rx="4" fill="#a1a1aa"/>
 </svg>
